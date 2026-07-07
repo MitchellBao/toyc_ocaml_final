@@ -36,3 +36,30 @@ if grep -q 'mul ' _build/smoke/const_fold_opt.s || grep -q 'add t0' _build/smoke
   echo "const_fold_opt still contains foldable arithmetic" >&2
   exit 1
 fi
+
+dune exec toyc_compiler -- < tests/samples/forward_call.tc > _build/smoke/forward_call.s
+grep -q '^f:' _build/smoke/forward_call.s
+grep -q 'call f' _build/smoke/forward_call.s
+
+dune exec toyc_compiler -- -opt < tests/samples/call_expr.tc > _build/smoke/call_expr_opt.s
+grep -q 'call f' _build/smoke/call_expr_opt.s
+grep -Eq 'addi? t0' _build/smoke/call_expr_opt.s
+
+dune exec toyc_compiler -- -opt < tests/samples/side_effect_opt.tc > _build/smoke/side_effect_opt.s
+grep -q 'call inc' _build/smoke/side_effect_opt.s
+
+dune exec toyc_compiler -- -opt < tests/samples/global_mutation.tc > _build/smoke/global_mutation_opt.s
+grep -q 'call setg' _build/smoke/global_mutation_opt.s
+grep -q 'la t1, g' _build/smoke/global_mutation_opt.s
+
+dune exec toyc_compiler -- -opt < tests/samples/large_imm.tc > _build/smoke/large_imm_opt.s
+if grep -Eq 'addi [^,]+, [^,]+, -?[0-9]{4,}' _build/smoke/large_imm_opt.s; then
+  echo "large_imm_opt contains an addi immediate outside the 12-bit range" >&2
+  exit 1
+fi
+
+dune exec toyc_compiler -- -opt < tests/samples/many_variables.tc > _build/smoke/many_variables_opt.s
+if grep -Eq '[ls]w [^,]+, -?[0-9]{4,}\\([^)]*\\)' _build/smoke/many_variables_opt.s; then
+  echo "many_variables_opt contains a stack offset outside the 12-bit range" >&2
+  exit 1
+fi

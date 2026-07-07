@@ -24,6 +24,12 @@ let const_value = function
   | EInt n -> Some n
   | _ -> None
 
+let rec has_side_effect = function
+  | ECall _ -> true
+  | EUnOp (_, e) -> has_side_effect e
+  | EBinOp (_, e1, e2) -> has_side_effect e1 || has_side_effect e2
+  | EInt _ | EId _ -> false
+
 let rec optimize_expr env = function
   | EInt n -> EInt n
   | EId id ->
@@ -61,14 +67,17 @@ and simplify_binop op e1 e2 =
   match op, e1, e2 with
   | Add, EInt 0, e | Add, e, EInt 0 -> e
   | Sub, e, EInt 0 -> e
-  | Mul, EInt 0, _ | Mul, _, EInt 0 -> EInt 0
+  | Mul, EInt 0, e when not (has_side_effect e) -> EInt 0
+  | Mul, e, EInt 0 when not (has_side_effect e) -> EInt 0
   | Mul, EInt 1, e | Mul, e, EInt 1 -> e
   | Div, e, EInt 1 -> e
-  | Mod, _, EInt 1 -> EInt 0
-  | And, EInt 0, _ | And, _, EInt 0 -> EInt 0
-  | And, EInt 1, e | And, e, EInt 1 -> e
-  | Or, EInt 0, e | Or, e, EInt 0 -> e
-  | Or, EInt _, _ | Or, _, EInt _ -> EInt 1
+  | Mod, e, EInt 1 when not (has_side_effect e) -> EInt 0
+  | And, EInt 0, _ -> EInt 0
+  | And, e, EInt 0 when not (has_side_effect e) -> EInt 0
+  | And, EInt 1, e | And, e, EInt 1 -> EBinOp (Neq, e, EInt 0)
+  | Or, EInt 0, e | Or, e, EInt 0 -> EBinOp (Neq, e, EInt 0)
+  | Or, EInt _, _ -> EInt 1
+  | Or, e, EInt _ when not (has_side_effect e) -> EInt 1
   | _ -> EBinOp (op, e1, e2)
 
 let env_of_const_expr env id expr =
@@ -158,6 +167,13 @@ let optimize_decl env decl =
   let decl = { decl with init } in
   (env_of_const_expr env decl.name init, decl)
 
+let optimize_top_decl env decl =
+  let init = optimize_expr env decl.init in
+  let decl = { decl with init } in
+  match decl.kind with
+  | Const -> (env_of_const_expr env decl.name init, decl)
+  | Var -> (StringMap.remove decl.name env, decl)
+
 let optimize_func env f =
   let _, body, _ = optimize_stmt env f.body in
   { f with body }
@@ -168,7 +184,7 @@ let optimize_comp_unit (CUnit items) =
       (fun (env, acc) item ->
         match item with
         | TopDecl decl ->
-            let env, decl = optimize_decl env decl in
+            let env, decl = optimize_top_decl env decl in
             (env, TopDecl decl :: acc)
         | TopFunc f ->
             (env, TopFunc (optimize_func env f) :: acc))

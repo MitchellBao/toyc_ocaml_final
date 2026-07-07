@@ -1,0 +1,10 @@
+int g = 0;
+
+int inc() {
+  g = g + 1;
+  return 2;
+}
+
+int main() {
+  return inc() * 0 + g;
+}

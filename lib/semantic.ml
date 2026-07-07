@@ -195,19 +195,31 @@ let add_params env params =
     env params
 
 let check_func env f =
-  let env_with_self = add_function_header env f in
-  let func_env = enter_scope env_with_self |> fun e -> add_params e f.params in
+  let func_env = enter_scope env |> fun e -> add_params e f.params in
   ignore (check_stmt func_env (convert_func_type f.return_type) f.body);
   if f.return_type = Ast.TInt && not (always_returns f.body) then
     raise (Semantic_error ("missing return in function: " ^ f.name));
-  env_with_self
+  env
 
-let check_top_item env = function
-  | TopDecl decl -> check_decl env decl
-  | TopFunc f -> check_func env f
+let add_top_function env = function
+  | TopFunc f -> add_function_header env f
+  | TopDecl _ -> env
 
 let check_comp_unit (CUnit items) =
-  let env = List.fold_left check_top_item empty_env items in
+  let env_with_funcs = List.fold_left add_top_function empty_env items in
+  let env =
+    List.fold_left
+      (fun env item ->
+        match item with
+        | TopDecl decl -> check_decl env decl
+        | TopFunc _ -> env)
+      env_with_funcs items
+  in
+  List.iter
+    (function
+      | TopFunc f -> ignore (check_func env f)
+      | TopDecl _ -> ())
+    items;
   match lookup env "main" with
   | FuncSym { ret = IntTy; params = [] } -> env
   | FuncSym _ -> raise (Semantic_error "main must be int main()")

@@ -6,13 +6,41 @@ let ra = "ra"
 let a0 = "a0"
 let t0 = "t0"
 let t1 = "t1"
-let temp_regs = [| "t0"; "t1"; "t2"; "t3"; "t4"; "t5"; "t6" |]
+let temp_regs = [| "t0"; "t1"; "t2"; "t3"; "t4"; "t5" |]
 let saved_regs = [| "s1"; "s2"; "s3"; "s4"; "s5"; "s6"; "s7"; "s8"; "s9"; "s10"; "s11" |]
 
 let label_counter = ref 0
 let new_label prefix =
   incr label_counter;
   prefix ^ string_of_int !label_counter
+
+let fits_imm12 n =
+  n >= -2048 && n <= 2047
+
+let emit_addi oc dst src imm =
+  if imm = 0 then begin
+    if dst <> src then Printf.fprintf oc "  mv %s, %s\n" dst src
+  end else if fits_imm12 imm then
+    Printf.fprintf oc "  addi %s, %s, %d\n" dst src imm
+  else begin
+    Printf.fprintf oc "  li t6, %d\n" imm;
+    Printf.fprintf oc "  add %s, %s, t6\n" dst src
+  end
+
+let emit_mem oc op reg offset base =
+  if fits_imm12 offset then
+    Printf.fprintf oc "  %s %s, %d(%s)\n" op reg offset base
+  else begin
+    Printf.fprintf oc "  li t6, %d\n" offset;
+    Printf.fprintf oc "  add t6, %s, t6\n" base;
+    Printf.fprintf oc "  %s %s, 0(t6)\n" op reg
+  end
+
+let emit_lw oc reg offset base =
+  emit_mem oc "lw" reg offset base
+
+let emit_sw oc reg offset base =
+  emit_mem oc "sw" reg offset base
 
 type storage =
   | Stack of int
@@ -30,6 +58,12 @@ type env = {
 }
 
 let asm_label name = name
+
+let rec expr_has_call = function
+  | ECall _ -> true
+  | EUnOp (_, e) -> expr_has_call e
+  | EBinOp (_, e1, e2) -> expr_has_call e1 || expr_has_call e2
+  | EInt _ | EId _ -> false
 
 let rec const_eval globals = function
   | EInt n -> Some n
@@ -100,10 +134,10 @@ let emit_load_into oc env dst id =
   | ConstValue n -> Printf.fprintf oc "  li %s, %d\n" dst n
   | Reg reg ->
       if dst <> reg then Printf.fprintf oc "  mv %s, %s\n" dst reg
-  | Stack offset -> Printf.fprintf oc "  lw %s, %d(%s)\n" dst offset fp
+  | Stack offset -> emit_lw oc dst offset fp
   | Global label ->
       Printf.fprintf oc "  la %s, %s\n" t1 label;
-      Printf.fprintf oc "  lw %s, 0(%s)\n" dst t1
+      emit_lw oc dst 0 t1
 
 let emit_load oc env id =
   emit_load_into oc env t0 id
@@ -113,10 +147,10 @@ let emit_store oc env id =
   | ConstValue _ -> failwith ("internal error: cannot store const " ^ id)
   | Reg reg ->
       if reg <> t0 then Printf.fprintf oc "  mv %s, %s\n" reg t0
-  | Stack offset -> Printf.fprintf oc "  sw %s, %d(%s)\n" t0 offset fp
+  | Stack offset -> emit_sw oc t0 offset fp
   | Global label ->
       Printf.fprintf oc "  la %s, %s\n" t1 label;
-      Printf.fprintf oc "  sw %s, 0(%s)\n" t0 t1
+      emit_sw oc t0 0 t1
 
 let emit_binop oc op dst rhs =
   match op with
@@ -168,35 +202,36 @@ let rec gen_expr_into oc env reg_index expr =
       Printf.fprintf oc "%s:\n" end_label
   | EBinOp (Add, e, EInt n) | EBinOp (Add, EInt n, e) ->
       gen_expr_into oc env reg_index e;
-      Printf.fprintf oc "  addi %s, %s, %d\n" dst dst n
+      emit_addi oc dst dst n
   | EBinOp (Sub, e, EInt n) ->
       gen_expr_into oc env reg_index e;
-      Printf.fprintf oc "  addi %s, %s, %d\n" dst dst (-n)
+      emit_addi oc dst dst (-n)
   | EBinOp (op, e1, e2) ->
-      if reg_index + 1 < Array.length temp_regs then begin
+      if reg_index + 1 < Array.length temp_regs && not (expr_has_call e2) then begin
         gen_expr_into oc env reg_index e1;
         gen_expr_into oc env (reg_index + 1) e2;
         emit_binop oc op dst temp_regs.(reg_index + 1)
       end else begin
         gen_expr_into oc env reg_index e1;
-        Printf.fprintf oc "  addi %s, %s, -4\n" sp sp;
-        Printf.fprintf oc "  sw %s, 0(%s)\n" dst sp;
+        let rhs_reg = if dst = t1 then "t6" else t1 in
+        emit_addi oc sp sp (-4);
+        emit_sw oc dst 0 sp;
         gen_expr oc env e2;
-        Printf.fprintf oc "  mv %s, %s\n" t1 t0;
-        Printf.fprintf oc "  lw %s, 0(%s)\n" dst sp;
-        Printf.fprintf oc "  addi %s, %s, 4\n" sp sp;
-        emit_binop oc op dst t1
+        Printf.fprintf oc "  mv %s, %s\n" rhs_reg t0;
+        emit_lw oc dst 0 sp;
+        emit_addi oc sp sp 4;
+        emit_binop oc op dst rhs_reg
       end
   | ECall (id, args) ->
       let arg_space = 4 * List.length args in
-      if arg_space > 0 then Printf.fprintf oc "  addi %s, %s, -%d\n" sp sp arg_space;
+      if arg_space > 0 then emit_addi oc sp sp (-arg_space);
       List.iteri
         (fun i arg ->
           gen_expr oc env arg;
-          Printf.fprintf oc "  sw %s, %d(%s)\n" t0 (i * 4) sp)
+          emit_sw oc t0 (i * 4) sp)
         args;
       Printf.fprintf oc "  call %s\n" id;
-      if arg_space > 0 then Printf.fprintf oc "  addi %s, %s, %d\n" sp sp arg_space;
+      if arg_space > 0 then emit_addi oc sp sp arg_space;
       if dst <> a0 then Printf.fprintf oc "  mv %s, %s\n" dst a0
 
 and gen_expr oc env expr =
@@ -293,28 +328,28 @@ let gen_func_def oc globals f =
   Printf.fprintf oc "  sw %s, 4(%s)\n" ra sp;
   Printf.fprintf oc "  sw %s, 0(%s)\n" fp sp;
   Printf.fprintf oc "  mv %s, %s\n" fp sp;
-  if frame_extra > 0 then Printf.fprintf oc "  addi %s, %s, -%d\n" sp sp frame_extra;
+  if frame_extra > 0 then emit_addi oc sp sp (-frame_extra);
   for i = 0 to used_saved_regs - 1 do
-    Printf.fprintf oc "  sw %s, -%d(%s)\n" saved_regs.(i) (locals_space + ((i + 1) * 4)) fp
+    emit_sw oc saved_regs.(i) (-(locals_space + ((i + 1) * 4))) fp
   done;
   List.iteri
     (fun i (PInt id) ->
       match lookup param_env id with
-      | Reg reg -> Printf.fprintf oc "  lw %s, %d(%s)\n" reg (8 + i * 4) fp
+      | Reg reg -> emit_lw oc reg (8 + i * 4) fp
       | Stack offset ->
-          Printf.fprintf oc "  lw %s, %d(%s)\n" t0 (8 + i * 4) fp;
-          Printf.fprintf oc "  sw %s, %d(%s)\n" t0 offset fp
+          emit_lw oc t0 (8 + i * 4) fp;
+          emit_sw oc t0 offset fp
       | Global _ | ConstValue _ -> assert false)
     f.params;
   ignore (gen_stmt oc param_env f.body);
   Printf.fprintf oc "%s:\n" exit_label;
   for i = 0 to used_saved_regs - 1 do
-    Printf.fprintf oc "  lw %s, -%d(%s)\n" saved_regs.(i) (locals_space + ((i + 1) * 4)) fp
+    emit_lw oc saved_regs.(i) (-(locals_space + ((i + 1) * 4))) fp
   done;
   Printf.fprintf oc "  mv %s, %s\n" sp fp;
-  Printf.fprintf oc "  lw %s, 4(%s)\n" ra sp;
-  Printf.fprintf oc "  lw %s, 0(%s)\n" fp sp;
-  Printf.fprintf oc "  addi %s, %s, 8\n" sp sp;
+  emit_lw oc ra 4 sp;
+  emit_lw oc fp 0 sp;
+  emit_addi oc sp sp 8;
   Printf.fprintf oc "  ret\n\n"
 
 let global_init globals decl =

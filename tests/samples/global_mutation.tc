@@ -1,0 +1,11 @@
+int g = 1;
+
+void setg() {
+  g = 5;
+  return;
+}
+
+int main() {
+  setg();
+  return g;
+}
