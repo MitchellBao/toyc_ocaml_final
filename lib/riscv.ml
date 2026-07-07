@@ -6,6 +6,8 @@ let ra = "ra"
 let a0 = "a0"
 let t0 = "t0"
 let t1 = "t1"
+let temp_regs = [| "t0"; "t1"; "t2"; "t3"; "t4"; "t5"; "t6" |]
+let saved_regs = [| "s1"; "s2"; "s3"; "s4"; "s5"; "s6"; "s7"; "s8"; "s9"; "s10"; "s11" |]
 
 let label_counter = ref 0
 let new_label prefix =
@@ -13,13 +15,15 @@ let new_label prefix =
   prefix ^ string_of_int !label_counter
 
 type storage =
-  | Local of int
+  | Stack of int
+  | Reg of string
   | Global of string
   | ConstValue of int
 
 type env = {
   names: (id * storage) list;
   next_offset: int;
+  next_saved_reg: int;
   exit_label: string;
   break_label: string option;
   continue_label: string option;
@@ -72,8 +76,12 @@ let rec count_decls = function
   | SWhile (_, body) -> count_decls body
 
 let add_local env id =
-  let offset = env.next_offset - 4 in
-  ({ env with names = (id, Local offset) :: env.names; next_offset = offset }, offset)
+  if env.next_saved_reg < Array.length saved_regs then
+    let reg = saved_regs.(env.next_saved_reg) in
+    ({ env with names = (id, Reg reg) :: env.names; next_saved_reg = env.next_saved_reg + 1 }, Reg reg)
+  else
+    let offset = env.next_offset - 4 in
+    ({ env with names = (id, Stack offset) :: env.names; next_offset = offset }, Stack offset)
 
 let rec collect_local_names env = function
   | SEmpty | SExpr _ | SReturn _ | SBreak | SContinue | SAssign _ -> env
@@ -87,74 +95,97 @@ let rec collect_local_names env = function
       end
   | SWhile (_, body) -> collect_local_names env body
 
-let emit_load oc env id =
+let emit_load_into oc env dst id =
   match lookup env id with
-  | ConstValue n -> Printf.fprintf oc "  li %s, %d\n" t0 n
-  | Local offset -> Printf.fprintf oc "  lw %s, %d(%s)\n" t0 offset fp
+  | ConstValue n -> Printf.fprintf oc "  li %s, %d\n" dst n
+  | Reg reg ->
+      if dst <> reg then Printf.fprintf oc "  mv %s, %s\n" dst reg
+  | Stack offset -> Printf.fprintf oc "  lw %s, %d(%s)\n" dst offset fp
   | Global label ->
       Printf.fprintf oc "  la %s, %s\n" t1 label;
-      Printf.fprintf oc "  lw %s, 0(%s)\n" t0 t1
+      Printf.fprintf oc "  lw %s, 0(%s)\n" dst t1
+
+let emit_load oc env id =
+  emit_load_into oc env t0 id
 
 let emit_store oc env id =
   match lookup env id with
   | ConstValue _ -> failwith ("internal error: cannot store const " ^ id)
-  | Local offset -> Printf.fprintf oc "  sw %s, %d(%s)\n" t0 offset fp
+  | Reg reg ->
+      if reg <> t0 then Printf.fprintf oc "  mv %s, %s\n" reg t0
+  | Stack offset -> Printf.fprintf oc "  sw %s, %d(%s)\n" t0 offset fp
   | Global label ->
       Printf.fprintf oc "  la %s, %s\n" t1 label;
       Printf.fprintf oc "  sw %s, 0(%s)\n" t0 t1
 
-let rec gen_expr oc env = function
-  | EInt n -> Printf.fprintf oc "  li %s, %d\n" t0 n
-  | EId id -> emit_load oc env id
+let emit_binop oc op dst rhs =
+  match op with
+  | Add -> Printf.fprintf oc "  add %s, %s, %s\n" dst dst rhs
+  | Sub -> Printf.fprintf oc "  sub %s, %s, %s\n" dst dst rhs
+  | Mul -> Printf.fprintf oc "  mul %s, %s, %s\n" dst dst rhs
+  | Div -> Printf.fprintf oc "  div %s, %s, %s\n" dst dst rhs
+  | Mod -> Printf.fprintf oc "  rem %s, %s, %s\n" dst dst rhs
+  | Eq -> Printf.fprintf oc "  sub %s, %s, %s\n  seqz %s, %s\n" dst dst rhs dst dst
+  | Neq -> Printf.fprintf oc "  sub %s, %s, %s\n  snez %s, %s\n" dst dst rhs dst dst
+  | Lt -> Printf.fprintf oc "  slt %s, %s, %s\n" dst dst rhs
+  | Le -> Printf.fprintf oc "  sgt %s, %s, %s\n  xori %s, %s, 1\n" dst dst rhs dst dst
+  | Gt -> Printf.fprintf oc "  sgt %s, %s, %s\n" dst dst rhs
+  | Ge -> Printf.fprintf oc "  slt %s, %s, %s\n  xori %s, %s, 1\n" dst dst rhs dst dst
+  | And | Or -> assert false
+
+let rec gen_expr_into oc env reg_index expr =
+  let dst = temp_regs.(reg_index) in
+  match expr with
+  | EInt n -> Printf.fprintf oc "  li %s, %d\n" dst n
+  | EId id -> emit_load_into oc env dst id
   | EUnOp (op, e) ->
-      gen_expr oc env e;
+      gen_expr_into oc env reg_index e;
       begin match op with
-      | Neg -> Printf.fprintf oc "  neg %s, %s\n" t0 t0
-      | Not -> Printf.fprintf oc "  seqz %s, %s\n" t0 t0
+      | Neg -> Printf.fprintf oc "  neg %s, %s\n" dst dst
+      | Not -> Printf.fprintf oc "  seqz %s, %s\n" dst dst
       end
   | EBinOp (And, e1, e2) ->
       let false_label = new_label "L_and_false" in
       let end_label = new_label "L_and_end" in
-      gen_expr oc env e1;
-      Printf.fprintf oc "  beqz %s, %s\n" t0 false_label;
-      gen_expr oc env e2;
-      Printf.fprintf oc "  snez %s, %s\n" t0 t0;
+      gen_expr_into oc env reg_index e1;
+      Printf.fprintf oc "  beqz %s, %s\n" dst false_label;
+      gen_expr_into oc env reg_index e2;
+      Printf.fprintf oc "  snez %s, %s\n" dst dst;
       Printf.fprintf oc "  j %s\n" end_label;
       Printf.fprintf oc "%s:\n" false_label;
-      Printf.fprintf oc "  li %s, 0\n" t0;
+      Printf.fprintf oc "  li %s, 0\n" dst;
       Printf.fprintf oc "%s:\n" end_label
   | EBinOp (Or, e1, e2) ->
       let true_label = new_label "L_or_true" in
       let end_label = new_label "L_or_end" in
-      gen_expr oc env e1;
-      Printf.fprintf oc "  bnez %s, %s\n" t0 true_label;
-      gen_expr oc env e2;
-      Printf.fprintf oc "  snez %s, %s\n" t0 t0;
+      gen_expr_into oc env reg_index e1;
+      Printf.fprintf oc "  bnez %s, %s\n" dst true_label;
+      gen_expr_into oc env reg_index e2;
+      Printf.fprintf oc "  snez %s, %s\n" dst dst;
       Printf.fprintf oc "  j %s\n" end_label;
       Printf.fprintf oc "%s:\n" true_label;
-      Printf.fprintf oc "  li %s, 1\n" t0;
+      Printf.fprintf oc "  li %s, 1\n" dst;
       Printf.fprintf oc "%s:\n" end_label
+  | EBinOp (Add, e, EInt n) | EBinOp (Add, EInt n, e) ->
+      gen_expr_into oc env reg_index e;
+      Printf.fprintf oc "  addi %s, %s, %d\n" dst dst n
+  | EBinOp (Sub, e, EInt n) ->
+      gen_expr_into oc env reg_index e;
+      Printf.fprintf oc "  addi %s, %s, %d\n" dst dst (-n)
   | EBinOp (op, e1, e2) ->
-      gen_expr oc env e1;
-      Printf.fprintf oc "  addi %s, %s, -4\n" sp sp;
-      Printf.fprintf oc "  sw %s, 0(%s)\n" t0 sp;
-      gen_expr oc env e2;
-      Printf.fprintf oc "  mv %s, %s\n" t1 t0;
-      Printf.fprintf oc "  lw %s, 0(%s)\n" t0 sp;
-      Printf.fprintf oc "  addi %s, %s, 4\n" sp sp;
-      begin match op with
-      | Add -> Printf.fprintf oc "  add %s, %s, %s\n" t0 t0 t1
-      | Sub -> Printf.fprintf oc "  sub %s, %s, %s\n" t0 t0 t1
-      | Mul -> Printf.fprintf oc "  mul %s, %s, %s\n" t0 t0 t1
-      | Div -> Printf.fprintf oc "  div %s, %s, %s\n" t0 t0 t1
-      | Mod -> Printf.fprintf oc "  rem %s, %s, %s\n" t0 t0 t1
-      | Eq -> Printf.fprintf oc "  sub %s, %s, %s\n  seqz %s, %s\n" t0 t0 t1 t0 t0
-      | Neq -> Printf.fprintf oc "  sub %s, %s, %s\n  snez %s, %s\n" t0 t0 t1 t0 t0
-      | Lt -> Printf.fprintf oc "  slt %s, %s, %s\n" t0 t0 t1
-      | Le -> Printf.fprintf oc "  sgt %s, %s, %s\n  xori %s, %s, 1\n" t0 t0 t1 t0 t0
-      | Gt -> Printf.fprintf oc "  sgt %s, %s, %s\n" t0 t0 t1
-      | Ge -> Printf.fprintf oc "  slt %s, %s, %s\n  xori %s, %s, 1\n" t0 t0 t1 t0 t0
-      | And | Or -> assert false
+      if reg_index + 1 < Array.length temp_regs then begin
+        gen_expr_into oc env reg_index e1;
+        gen_expr_into oc env (reg_index + 1) e2;
+        emit_binop oc op dst temp_regs.(reg_index + 1)
+      end else begin
+        gen_expr_into oc env reg_index e1;
+        Printf.fprintf oc "  addi %s, %s, -4\n" sp sp;
+        Printf.fprintf oc "  sw %s, 0(%s)\n" dst sp;
+        gen_expr oc env e2;
+        Printf.fprintf oc "  mv %s, %s\n" t1 t0;
+        Printf.fprintf oc "  lw %s, 0(%s)\n" dst sp;
+        Printf.fprintf oc "  addi %s, %s, 4\n" sp sp;
+        emit_binop oc op dst t1
       end
   | ECall (id, args) ->
       let arg_space = 4 * List.length args in
@@ -166,7 +197,10 @@ let rec gen_expr oc env = function
         args;
       Printf.fprintf oc "  call %s\n" id;
       if arg_space > 0 then Printf.fprintf oc "  addi %s, %s, %d\n" sp sp arg_space;
-      Printf.fprintf oc "  mv %s, %s\n" t0 a0
+      if dst <> a0 then Printf.fprintf oc "  mv %s, %s\n" dst a0
+
+and gen_expr oc env expr =
+  gen_expr_into oc env 0 expr
 
 let rec gen_stmt oc env = function
   | SEmpty -> env
@@ -243,21 +277,40 @@ let gen_func_def oc globals f =
   let param_env, _ =
     List.fold_left
       (fun (env, i) (PInt id) ->
-        let param_offset = 8 + i * 4 in
-        ({ env with names = (id, Local param_offset) :: env.names }, i + 1))
-      ({ names = globals; next_offset = 0; exit_label; break_label = None; continue_label = None }, 0)
+        let env, _storage = add_local env id in
+        (env, i + 1))
+      ({ names = globals; next_offset = 0; next_saved_reg = 0; exit_label; break_label = None; continue_label = None }, 0)
       f.params
   in
-  let locals_space = count_decls f.body * 4 in
+  let env_for_locals = collect_local_names param_env f.body in
+  let used_saved_regs = env_for_locals.next_saved_reg in
+  let saved_space = used_saved_regs * 4 in
+  let locals_space = -env_for_locals.next_offset in
+  let frame_extra = saved_space + locals_space in
   Printf.fprintf oc ".global %s\n" f.name;
   Printf.fprintf oc "%s:\n" f.name;
   Printf.fprintf oc "  addi %s, %s, -8\n" sp sp;
   Printf.fprintf oc "  sw %s, 4(%s)\n" ra sp;
   Printf.fprintf oc "  sw %s, 0(%s)\n" fp sp;
   Printf.fprintf oc "  mv %s, %s\n" fp sp;
-  if locals_space > 0 then Printf.fprintf oc "  addi %s, %s, -%d\n" sp sp locals_space;
+  if frame_extra > 0 then Printf.fprintf oc "  addi %s, %s, -%d\n" sp sp frame_extra;
+  for i = 0 to used_saved_regs - 1 do
+    Printf.fprintf oc "  sw %s, -%d(%s)\n" saved_regs.(i) (locals_space + ((i + 1) * 4)) fp
+  done;
+  List.iteri
+    (fun i (PInt id) ->
+      match lookup param_env id with
+      | Reg reg -> Printf.fprintf oc "  lw %s, %d(%s)\n" reg (8 + i * 4) fp
+      | Stack offset ->
+          Printf.fprintf oc "  lw %s, %d(%s)\n" t0 (8 + i * 4) fp;
+          Printf.fprintf oc "  sw %s, %d(%s)\n" t0 offset fp
+      | Global _ | ConstValue _ -> assert false)
+    f.params;
   ignore (gen_stmt oc param_env f.body);
   Printf.fprintf oc "%s:\n" exit_label;
+  for i = 0 to used_saved_regs - 1 do
+    Printf.fprintf oc "  lw %s, -%d(%s)\n" saved_regs.(i) (locals_space + ((i + 1) * 4)) fp
+  done;
   Printf.fprintf oc "  mv %s, %s\n" sp fp;
   Printf.fprintf oc "  lw %s, 4(%s)\n" ra sp;
   Printf.fprintf oc "  lw %s, 0(%s)\n" fp sp;

@@ -1,6 +1,6 @@
 (library
  (name lex_project)
- (modules ast lexer parser semantic riscv))
+ (modules ast lexer parser semantic optimizer riscv))
 
 (ocamllex lexer)
 (menhir
